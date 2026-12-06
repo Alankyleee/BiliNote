@@ -147,30 +147,21 @@ def youtube_ytdlp_auth_context(platform: str = "youtube") -> Iterator[Tuple[Dict
     cookie_domain = f".{platform}.com"
 
     try:
-        # 非 YouTube 平台（如抖音）：如果用户在 BiliNote 后台手动配置了该平台 Cookie，优先使用；
-        # 否则自动复用服务器端持久化 Chrome 浏览器中的登录态。
-        if platform != "youtube":
-            try:
-                from app.services.cookie_manager import CookieConfigManager
-
-                raw_platform_cookie = CookieConfigManager().get(platform)
-            except Exception:
-                raw_platform_cookie = None
-
-            if raw_platform_cookie and raw_platform_cookie.strip():
-                tmp_dir = tempfile.TemporaryDirectory(prefix=f"{platform}_cookie_file_")
-                cookie_path = _write_netscape_cookies_from_header(
-                    raw_platform_cookie.strip(),
-                    Path(tmp_dir.name) / "cookies.txt",
-                    domain=cookie_domain,
-                )
-                opts["cookiefile"] = str(cookie_path)
-                auth_mode = f"cookie_manager:{platform}"
-                yield opts, auth_mode
-                return
-
+        # 优先复用服务器端持久化 Chrome 浏览器中的实时登录态（浏览器会自动续期 Cookie，
+        # 避免 downloader.json 里的静态 Cookie 长期后过期覆盖最新登录态）；
+        # 若 Chrome 中不存在该平台的有效 Cookie，再回退到后台 CookieConfigManager。
         discovered = discover_browser_profile()
-        if discovered is not None:
+        use_browser = discovered is not None
+        if use_browser and platform != "youtube":
+            # 确认 Chrome 中确实有该平台的 Cookie，否则走 CookieConfigManager
+            try:
+                domain_cookies = extract_cookie_header_for_domain(f"{platform}.com")
+                if not domain_cookies:
+                    use_browser = False
+            except Exception:
+                use_browser = False
+
+        if use_browser and discovered is not None:
             browser, profile_dir = discovered
             if str(profile_dir):
                 tmp_dir = tempfile.TemporaryDirectory(prefix=f"{platform}_browser_profile_")

@@ -63,9 +63,12 @@ class BilibiliDownloader(Downloader, ABC):
             ydl_opts = {
                 **YDL_RETRY_OPTS,
                 **auth_opts,
-                'format': 'bestaudio[ext=m4a]/bestaudio/best',
+                'format': "bestaudio[ext=m4a][url!*='akamaized.net']/bestaudio[ext=m4a]/bestaudio/best",
                 'outtmpl': output_path,
-                'http_headers': {'Referer': 'https://www.bilibili.com'},
+                'http_headers': {
+                    'Referer': 'https://www.bilibili.com/',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                },
                 'noplaylist': True,
                 'quiet': False,
             }
@@ -126,9 +129,13 @@ class BilibiliDownloader(Downloader, ABC):
             ydl_opts = {
                 **YDL_RETRY_OPTS,
                 **auth_opts,
-                'format': 'bv*[ext=mp4]/bestvideo+bestaudio/best',
+                # 海外机房请求 B 站 Akamai 镜像（akamaized.net）常返回 HTTP 567，优先选 bilivideo 镜像
+                'format': "bv*[ext=mp4][url!*='akamaized.net']/bv*[ext=mp4]/bestvideo+bestaudio/best",
                 'outtmpl': output_path,
-                'http_headers': {'Referer': 'https://www.bilibili.com'},
+                'http_headers': {
+                    'Referer': 'https://www.bilibili.com/',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                },
                 'noplaylist': True,
                 'quiet': False,
                 'merge_output_format': 'mp4',  # 确保合并成 mp4
