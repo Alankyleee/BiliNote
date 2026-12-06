@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { detectPlatform } from '~/logic/platform'
 import { settings, settingsReady, tasks, tasksReady, upsertTask } from '~/logic/storage'
 import { generateNote, getTaskStatus, resolveImageUrl } from '~/logic/api'
-import { fetchBilibiliSubtitle } from '~/logic/bilibili-subtitle'
+import { noteSubmission } from '~/logic/note-submission'
 import { NOTE_FORMATS, NOTE_STYLES, type NoteFormat, type TaskRecord } from '~/logic/types'
 import { getTaskDisplayTitle, normalizeVideoTitle } from '~/logic/task-display'
 
@@ -12,6 +12,7 @@ const tabTitle = ref<string>('')
 const tabId = ref<number | undefined>(undefined)
 const platform = computed(() => detectPlatform(tabUrl.value))
 const supported = computed(() => platform.value !== null)
+const youtube = computed(() => platform.value === 'youtube')
 
 const submitting = ref(false)
 const errorMsg = ref('')
@@ -67,36 +68,18 @@ async function start() {
   }
   submitting.value = true
   try {
-    // B 站：在用户浏览器里直接抓字幕（带本地登录态 cookie），跳过后端的 download_subtitles 与音频转写
-    const prefetched = platform.value === 'bilibili' ? await fetchBilibiliSubtitle(tabUrl.value) : null
-    const formats = settings.value.formats || []
-    const { task_id } = await generateNote({
-      video_url: tabUrl.value,
-      platform: platform.value!,
-      quality: settings.value.quality,
-      provider_id: settings.value.providerId,
-      model_name: settings.value.modelName,
-      // backend VideoRequest 同时接受 format 数组与 screenshot/link 单独布尔，从 formats 派生保持单一真相源
-      format: [...formats],
-      screenshot: formats.includes('screenshot'),
-      link: formats.includes('link'),
-      style: settings.value.style || undefined,
-      extras: settings.value.extras || undefined,
-      video_understanding: settings.value.video_understanding || undefined,
-      video_interval: settings.value.video_understanding ? settings.value.video_interval : undefined,
-      grid_size: settings.value.video_understanding ? settings.value.grid_size : undefined,
-      prefetched_transcript: prefetched ?? undefined,
-    })
+    const payload = await noteSubmission(tabUrl.value, platform.value!, settings.value, tabId.value)
+    const { task_id } = await generateNote(payload)
     activeTaskId.value = task_id
     upsertTask({
       taskId: task_id,
-      videoUrl: tabUrl.value,
-      platform: platform.value!,
+      videoUrl: payload.video_url,
+      platform: payload.platform,
       status: 'PENDING',
       message: '已提交',
       createdAt: Date.now(),
       updatedAt: Date.now(),
-      title: normalizeVideoTitle(tabTitle.value),
+      title: payload.title || normalizeVideoTitle(tabTitle.value),
     })
     poll(task_id)
     // 提交后顺手把侧边栏拉起来，免得用户来回切窗口
@@ -188,9 +171,13 @@ onUnmounted(() => {
       当前页面不是 BiliNote 支持的视频链接（Bilibili / YouTube / Douyin / Kuaishou）
     </div>
 
+    <div v-if="youtube" class="text-xs text-emerald-700 bg-emerald-50 px-2 py-1 rounded">
+      YouTube 模式：自动使用当前浏览器登录态提取字幕与画面，无需管理 Cookie
+    </div>
+
     <fieldset class="border rounded p-2 flex flex-col gap-2" :disabled="!supported || submitting">
       <div class="grid grid-cols-2 gap-2 text-xs">
-        <label class="flex flex-col gap-1">
+        <label v-if="!youtube" class="flex flex-col gap-1">
           <span class="text-gray-600">画质</span>
           <select v-model="settings.quality" class="border rounded px-1 py-0.5">
             <option value="fast">快速</option>

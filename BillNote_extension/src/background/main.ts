@@ -2,7 +2,8 @@ import { onMessage } from 'webext-bridge/background'
 import type { Settings, TaskRecord } from '~/logic/types'
 import { DEFAULT_SETTINGS, MAX_TASKS, SETTINGS_KEY, TASKS_KEY } from '~/logic/constants'
 import { detectPlatform } from '~/logic/platform'
-import { fetchBilibiliSubtitle } from '~/logic/bilibili-subtitle'
+import { backendJson } from '~/logic/backend-transport'
+import { noteSubmission } from '~/logic/note-submission'
 import { normalizeVideoTitle } from '~/logic/task-display'
 
 // only on dev mode
@@ -57,7 +58,7 @@ async function upsertTask(record: TaskRecord) {
 
 // ---------- 启动任务 ----------
 
-async function startTask(url: string, title?: string): Promise<{ ok: boolean, taskId?: string, error?: string }> {
+async function startTask(url: string, title?: string, tabId?: number): Promise<{ ok: boolean, taskId?: string, error?: string }> {
   const platform = detectPlatform(url)
   const displayTitle = normalizeVideoTitle(title)
   if (!platform)
@@ -69,47 +70,25 @@ async function startTask(url: string, title?: string): Promise<{ ok: boolean, ta
 
   const backend = settings.backendUrl.replace(/\/$/, '')
 
-  // B 站：先在浏览器里抓字幕（带本地登录态 cookie），随提交带过去
-  const prefetched = platform === 'bilibili' ? await fetchBilibiliSubtitle(url) : null
-
-  const formats = settings.formats || []
   try {
-    const res = await fetch(`${backend}/api/generate_note`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        video_url: url,
-        platform,
-        quality: settings.quality,
-        provider_id: settings.providerId,
-        model_name: settings.modelName,
-        // backend 同时接受 format 数组与 screenshot/link 单独布尔；从 formats 派生保持单一真相源
-        format: [...formats],
-        screenshot: formats.includes('screenshot'),
-        link: formats.includes('link'),
-        style: settings.style || undefined,
-        extras: settings.extras || undefined,
-        video_understanding: settings.video_understanding || undefined,
-        video_interval: settings.video_understanding ? settings.video_interval : undefined,
-        grid_size: settings.video_understanding ? settings.grid_size : undefined,
-        prefetched_transcript: prefetched ?? undefined,
-      }),
-    })
-    if (!res.ok)
-      return { ok: false, error: `HTTP ${res.status}` }
-    const body = await res.json() as { code: number, msg: string, data: { task_id: string } }
+    const payload = await noteSubmission(url, platform, settings, tabId)
+    const body = await backendJson<{ code: number, msg: string, data: { task_id: string } }>(
+      backend,
+      payload.video_id ? '/api/generate_youtube_note' : '/api/generate_note',
+      JSON.stringify(payload),
+    )
     if (body.code !== 0)
       return { ok: false, error: body.msg }
 
     await upsertTask({
       taskId: body.data.task_id,
-      videoUrl: url,
+      videoUrl: payload.video_url,
       platform,
       status: 'PENDING',
       message: '已提交',
       createdAt: Date.now(),
       updatedAt: Date.now(),
-      title: displayTitle,
+      title: payload.title || displayTitle,
     })
     return { ok: true, taskId: body.data.task_id }
   }
@@ -133,7 +112,7 @@ async function openSidePanelInTab(tabId?: number) {
 // ---------- 消息桥 ----------
 
 onMessage<{ url: string; title?: string }, 'bilinote-start'>('bilinote-start', async ({ data, sender }) => {
-  const result = await startTask(data.url, data.title)
+  const result = await startTask(data.url, data.title, sender?.tabId)
   // 成功就把侧边栏拉起来给用户看进度
   if (result.ok)
     await openSidePanelInTab(sender?.tabId)
@@ -171,7 +150,7 @@ browser.contextMenus?.onClicked.addListener(async (info, tab) => {
   const url = info.linkUrl || tab?.url
   if (!url)
     return
-  const result = await startTask(url, tab?.title)
+  const result = await startTask(url, tab?.title, tab?.id)
   if (result.ok)
     await openSidePanelInTab(tab?.id)
   else

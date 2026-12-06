@@ -1,5 +1,6 @@
 # app/routers/note.py
 import json
+import math
 import os
 import uuid
 from pathlib import Path
@@ -7,7 +8,7 @@ from typing import Optional
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, BackgroundTasks, UploadFile, File
-from pydantic import BaseModel, validator, field_validator, model_validator
+from pydantic import BaseModel, Field, validator, field_validator, model_validator
 from dataclasses import asdict
 
 from app.db.video_task_dao import get_task_by_video
@@ -77,6 +78,73 @@ class VideoRequest(BaseModel):
         return v
 
 
+class YouTubeBrowserRequest(VideoRequest):
+    video_id: str = Field(pattern=r"^[A-Za-z0-9_-]{11}$")
+    title: str = Field(min_length=1, max_length=500)
+    duration: float = Field(ge=0, allow_inf_nan=False)
+    prefetched_transcript: dict
+    uploader: Optional[str] = Field(default=None, max_length=200)
+    description: Optional[str] = Field(default=None, max_length=5000)
+    tags: Optional[list[str]] = Field(default=None, max_length=50)
+    cover_url: Optional[str] = Field(default=None, max_length=500)
+    storyboard_spec: Optional[str] = Field(default=None, max_length=8192)
+
+    @field_validator("prefetched_transcript")
+    @classmethod
+    def validate_browser_transcript(cls, transcript):
+        segments = transcript.get("segments")
+        if not isinstance(segments, list) or not 1 <= len(segments) <= 15000:
+            raise ValueError("YouTube 文字稿没有可用片段或片段数超出限制")
+        total = 0
+        for cue in segments:
+            if not isinstance(cue, dict) or not isinstance(cue.get("text"), str) or not cue["text"].strip():
+                raise ValueError("YouTube 文字稿包含无效片段")
+            start, end = cue.get("start"), cue.get("end")
+            if not all(type(t) in (int, float) and math.isfinite(t) and t >= 0 for t in (start, end)) or end < start:
+                raise ValueError("YouTube 文字稿包含无效时间戳")
+            total += len(cue["text"])
+        if total > 1_000_000:
+            raise ValueError("YouTube 文字稿过长")
+        raw_lang = transcript.get("language")
+        lang = raw_lang.strip()[:32] if isinstance(raw_lang, str) and raw_lang.strip() else "und"
+        return {"language": lang, "segments": segments}
+
+    @field_validator("tags")
+    @classmethod
+    def validate_tags(cls, tags):
+        if tags is None:
+            return None
+        cleaned = [str(tag).strip()[:80] for tag in tags if isinstance(tag, str) and tag.strip()]
+        return cleaned[:50]
+
+    @field_validator("cover_url")
+    @classmethod
+    def validate_cover_url(cls, value):
+        if not value:
+            return None
+        parsed = urlparse(value)
+        if parsed.scheme != "https" or parsed.hostname not in {"i.ytimg.com", "img.youtube.com"}:
+            return None
+        return value
+
+    @field_validator("storyboard_spec")
+    @classmethod
+    def validate_storyboard_spec(cls, value):
+        if not value:
+            return None
+        from app.utils.youtube_storyboard import parse_storyboard_spec
+        parse_storyboard_spec(value)
+        return value
+
+    @model_validator(mode="after")
+    def validate_browser_source(self):
+        if self.platform != "youtube" or self.video_url != f"https://www.youtube.com/watch?v={self.video_id}":
+            raise ValueError("YouTube 视频链接与字幕来源不匹配")
+        if self.task_id is not None:
+            raise ValueError("浏览器字幕导入需要创建新的笔记任务")
+        return self
+
+
 NOTE_OUTPUT_DIR = os.getenv("NOTE_OUTPUT_DIR", "note_results")
 UPLOAD_DIR = "uploads"
 
@@ -87,7 +155,7 @@ def save_note_to_file(task_id: str, note):
         json.dump(asdict(note), f, ensure_ascii=False, indent=2)
 
 
-def _persist_prefetched_transcript(task_id: str, transcript: dict) -> None:
+def _persist_prefetched_transcript(task_id: str, transcript: dict, youtube_video: dict | None = None) -> None:
     """把客户端预取的字幕写到 NoteGenerator 期望的转写缓存文件里。
 
     NoteGenerator.generate 会优先读 <task_id>_transcript.json，命中即跳过 download_subtitles
@@ -113,6 +181,8 @@ def _persist_prefetched_transcript(task_id: str, transcript: dict) -> None:
         "full_text": full_text,
         "segments": cleaned_segments,
     }
+    if youtube_video is not None:
+        payload["youtube_browser_video"] = youtube_video
 
     os.makedirs(NOTE_OUTPUT_DIR, exist_ok=True)
     target = os.path.join(NOTE_OUTPUT_DIR, f"{task_id}_transcript.json")
@@ -188,11 +258,23 @@ async def upload(file: UploadFile = File(...)):
 
 @router.post("/generate_note")
 def generate_note(data: VideoRequest, background_tasks: BackgroundTasks):
+    return _queue_note(data, background_tasks)
+
+
+@router.post("/generate_youtube_note")
+def generate_youtube_note(data: YouTubeBrowserRequest, background_tasks: BackgroundTasks):
+    youtube_video = data.model_dump(
+        include={"video_id", "title", "duration", "uploader", "description", "tags", "cover_url", "storyboard_spec"}
+    )
+    return _queue_note(data, background_tasks, youtube_video=youtube_video)
+
+
+def _queue_note(data: VideoRequest, background_tasks: BackgroundTasks, youtube_video: dict | None = None):
     try:
         # 就绪门禁：本地转写引擎（fast-whisper / mlx-whisper）必须等模型下载完才能跑视频，
         # 否则任务会卡在首次下载（慢 / OOM / 截断），用户只看到一个静默失败的任务。
         # 客户端已抓好字幕（prefetched_transcript）则不需要转写，跳过检查。
-        if not data.prefetched_transcript:
+        if not data.prefetched_transcript and youtube_video is None:
             from app.services.transcriber_config_manager import TranscriberConfigManager
             readiness = TranscriberConfigManager().is_model_ready()
             if not readiness["ready"]:
@@ -225,20 +307,25 @@ def generate_note(data: VideoRequest, background_tasks: BackgroundTasks):
             # 正常新建任务
             task_id = str(uuid.uuid4())
 
-        # 统一先写入 PENDING，表示已进入队列等待串行执行
-        NoteGenerator()._update_status(task_id, TaskStatus.PENDING)
-
         # 客户端已经抓好字幕的话，写到转写缓存文件，NoteGenerator 的 cache-hit 逻辑会直接用上
-        if data.prefetched_transcript:
+        if youtube_video is not None:
+            try:
+                _persist_prefetched_transcript(task_id, data.prefetched_transcript, youtube_video)
+            except (AttributeError, TypeError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail="浏览器传来的字幕格式无效") from exc
+        elif data.prefetched_transcript:
             try:
                 _persist_prefetched_transcript(task_id, data.prefetched_transcript)
             except Exception as e:
                 logger.warning(f"写入预取字幕失败 (task_id={task_id}): {e}")
 
+        NoteGenerator._update_status(task_id, TaskStatus.PENDING)
         background_tasks.add_task(run_note_task, task_id, data.video_url, data.platform, data.quality, data.link,
                                   data.screenshot, data.model_name, data.provider_id, data.format, data.style,
                                   data.extras, data.video_understanding, data.video_interval, data.grid_size)
         return R.success({"task_id": task_id})
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

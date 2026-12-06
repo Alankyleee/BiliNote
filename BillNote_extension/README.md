@@ -51,3 +51,19 @@ pnpm pack:xpi      # 打包 → ./extension.xpi （Firefox）
 ## 致谢
 
 骨架基于 [vitesse-webext](https://github.com/antfu-collective/vitesse-webext)（Antfu）。
+
+## YouTube 零配置浏览器模式（免 Cookie 管理）
+
+需要同时使用本仓库的后端与浏览器扩展。构建后，在 Chrome 的 `chrome://extensions` 启用开发者模式，加载本目录下的 `extension/`。在扩展设置页填好 BiliNote 地址并选择默认供应商与模型。
+
+1. 打开并登录你的 BiliNote 站点（如使用 Cloudflare Access 保护，保持一个已登录的 BiliNote 标签页打开即可）。
+2. 在 Chrome 中正常登录 YouTube（登录态完全由 Chrome 管理，YouTube Cookie **不会**发送或保存到后端服务器，也无需手动导出/刷新 Cookie）。
+3. 在任意 YouTube 视频页（支持 `watch` / `shorts` / `live` / `youtu.be`）点击悬浮按钮 **BiliNote**、点扩展图标或右键视频链接触发总结。
+
+扩展会使用你的浏览器登录态自动读取视频字幕（优先调用 YouTube 字幕轨，受限时自动回退到页面文字稿面板）、标题、作者、简介、标签以及 Storyboard 精灵图地址，后端无需调用 `yt-dlp` 即可完整支持：
+- Markdown 结构化笔记与多种笔记风格
+- 目录（TOC）、AI 总结、原片时间戳跳转
+- 原片截图（基于 YouTube Storyboard 裁切）与多模态视频理解（Storyboard 抽帧拼图）
+- 思维导图与基于 RAG 的 AI 问答
+
+如果遇到无任何字幕的纯音乐/无声视频，可通过 BiliNote 现有的**本地视频**入口上传媒体文件处理。

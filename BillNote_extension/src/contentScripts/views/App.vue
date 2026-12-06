@@ -1,24 +1,37 @@
 <script setup lang="ts">
 import 'uno.css'
-import { computed, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { sendMessage } from 'webext-bridge/content-script'
 import { detectPlatform, PLATFORM_LABELS } from '~/logic/platform'
 
-const platform = detectPlatform(window.location.href)
+const platform = ref(detectPlatform(window.location.href))
 const busy = ref(false)
 const toast = ref<{ kind: 'ok' | 'err', text: string } | null>(null)
 
-const label = computed(() => platform ? `用 BiliNote 总结这个${PLATFORM_LABELS[platform]}视频` : '')
+const label = computed(() => platform.value ? `用 BiliNote 总结这个${PLATFORM_LABELS[platform.value]}视频` : '')
+
+function updatePlatform() {
+  platform.value = detectPlatform(window.location.href)
+}
+
+onMounted(() => {
+  window.addEventListener('yt-navigate-finish', updatePlatform)
+  window.addEventListener('popstate', updatePlatform)
+})
+onUnmounted(() => {
+  window.removeEventListener('yt-navigate-finish', updatePlatform)
+  window.removeEventListener('popstate', updatePlatform)
+})
 
 async function trigger() {
-  if (!platform || busy.value)
+  if (!platform.value || busy.value)
     return
   busy.value = true
   toast.value = null
   try {
     const res = await sendMessage('bilinote-start', {
       url: window.location.href,
-      platform,
+      platform: platform.value,
       title: document.title,
     }, 'background')
     const ok = res && (res as any).ok

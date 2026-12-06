@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import { getDownloaderCookie, setDownloaderCookie } from '~/logic/api'
-import { SUPPORTED_COOKIE_PLATFORMS, syncCookieToBackend } from '~/logic/cookies'
+import { SUPPORTED_COOKIE_PLATFORMS, syncCookieToBackend, type CookiePlatform } from '~/logic/cookies'
 import { PLATFORM_LABELS } from '~/logic/platform'
-import type { Platform } from '~/logic/types'
 
 interface Row {
   cookie: string
@@ -20,7 +19,7 @@ function ensureRow(p: string) {
   return rows[p]
 }
 
-async function refreshOne(p: Exclude<Platform, 'local'>) {
+async function refreshOne(p: CookiePlatform) {
   const r = ensureRow(p)
   try {
     r.cookie = (await getDownloaderCookie(p)) ?? ''
@@ -36,7 +35,7 @@ async function refreshAll() {
   refreshing.value = false
 }
 
-async function syncFromBrowser(p: Exclude<Platform, 'local'>) {
+async function syncFromBrowser(p: CookiePlatform) {
   const r = ensureRow(p)
   r.busy = true
   r.status = { kind: 'idle', text: '从浏览器读取并同步…' }
@@ -49,7 +48,7 @@ async function syncFromBrowser(p: Exclude<Platform, 'local'>) {
   r.busy = false
 }
 
-async function saveManual(p: Exclude<Platform, 'local'>) {
+async function saveManual(p: CookiePlatform) {
   const r = ensureRow(p)
   r.busy = true
   r.status = { kind: 'idle', text: '保存中…' }
@@ -84,6 +83,13 @@ onMounted(() => {
         {{ refreshing ? '刷新中…' : '刷新' }}
       </button>
     </div>
+
+    <section class="section-card">
+      <h2 class="font-semibold">YouTube（免 Cookie 管理）</h2>
+      <p class="text-xs text-gray-500">
+        只要你在当前浏览器中已登录 YouTube，点击悬浮按钮、Popup 或右键菜单即可自动读取字幕、视频元信息与 Storyboard 画面，支持 Markdown 笔记、原片截图、原片跳转、视频理解、思维导图与 AI 问答；无需向服务器导出或维护 YouTube Cookie。
+      </p>
+    </section>
 
     <section
       v-for="p in SUPPORTED_COOKIE_PLATFORMS"

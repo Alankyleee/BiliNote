@@ -52,6 +52,20 @@ export interface GenerateRequest {
   }
 }
 
+export interface YouTubeBrowserSource {
+  video_id: string
+  title: string
+  duration: number
+  uploader?: string
+  description?: string
+  tags?: string[]
+  cover_url?: string
+  storyboard_spec?: string
+  prefetched_transcript: NonNullable<GenerateRequest['prefetched_transcript']>
+}
+
+export type NoteSubmission = GenerateRequest & Partial<YouTubeBrowserSource>
+
 export interface NoteResult {
   markdown: string
   transcript?: unknown

@@ -6,7 +6,7 @@ export function detectPlatform(url: string | undefined | null): Platform | null 
     return null
   if (/bilibili\.com\/video\//.test(url))
     return 'bilibili'
-  if (/(youtube\.com\/watch|youtu\.be\/)/.test(url))
+  if (/(youtube\.com\/(watch|shorts\/|live\/)|youtu\.be\/)/.test(url))
     return 'youtube'
   if (url.includes('douyin'))
     return 'douyin'

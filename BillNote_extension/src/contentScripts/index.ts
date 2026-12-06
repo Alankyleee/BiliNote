@@ -2,10 +2,22 @@ import { createApp } from 'vue'
 import App from './views/App.vue'
 import { setupApp } from '~/logic/common-setup'
 import { detectPlatform } from '~/logic/platform'
+import { registerBackendTab } from '~/logic/backend-transport'
+import { readYouTubeBrowserSource, youtubeVideoId } from '~/logic/youtube-transcript'
 
-// 只在支持的视频平台上挂悬浮按钮，避免污染其他网站
-(() => {
-  if (!detectPlatform(window.location.href))
+registerBackendTab()
+
+browser.runtime.onMessage.addListener((input, sender) => {
+  const message = input as { type?: string, videoId?: string } | null
+  if (sender.id !== browser.runtime.id || message?.type !== 'bilinote-youtube-transcript')
+    return undefined
+  if (!message.videoId || youtubeVideoId(location.href) !== message.videoId)
+    return Promise.reject(new Error('请切换到目标 YouTube 视频的播放页'))
+  return readYouTubeBrowserSource(message.videoId)
+})
+
+function mountVideoAction() {
+  if (!detectPlatform(window.location.href) || document.getElementById(__NAME__))
     return
 
   const container = document.createElement('div')
@@ -21,4 +33,10 @@ import { detectPlatform } from '~/logic/platform'
   const app = createApp(App)
   setupApp(app)
   app.mount(root)
-})()
+}
+
+mountVideoAction()
+if (['www.youtube.com', 'youtube.com', 'm.youtube.com'].includes(location.hostname)) {
+  window.addEventListener('yt-navigate-finish', mountVideoAction)
+  window.addEventListener('popstate', mountVideoAction)
+}

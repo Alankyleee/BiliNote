@@ -25,7 +25,7 @@ from app.gpt.gpt_factory import GPTFactory
 from app.models.audio_model import AudioDownloadResult
 from app.models.gpt_model import GPTSource
 from app.models.model_config import ModelConfig
-from app.models.notes_model import AudioDownloadResult, NoteResult
+from app.models.notes_model import NoteResult
 from app.models.transcriber_model import TranscriptResult, TranscriptSegment
 from app.services.constant import SUPPORT_PLATFORM_MAP
 from app.services.provider import ProviderService
@@ -34,8 +34,10 @@ from app.transcriber.transcriber_provider import get_transcriber, _transcribers
 from app.utils.note_helper import replace_content_markers, prepend_source_link
 from app.utils.screenshot_marker import extract_screenshot_timestamps
 from app.utils.status_code import StatusCode
+from app.utils.url_parser import extract_video_id
 from app.utils.video_helper import generate_screenshot
 from app.utils.video_reader import VideoReader
+from app.utils.youtube_storyboard import YouTubeStoryboardExtractor
 
 # ------------------ 环境变量与全局配置 ------------------
 
@@ -71,7 +73,7 @@ class NoteGenerator:
         self.model_size: str = config_manager.get_whisper_model_size()
         self.device: Optional[str] = None
         self.transcriber_type: str = config_manager.get_transcriber_type()
-        self.transcriber: Transcriber = self._init_transcriber()
+        self.transcriber: Optional[Transcriber] = None
         self.video_path: Optional[Path] = None
         self.video_img_urls=[]
         logger.info("NoteGenerator 初始化完成")
@@ -135,6 +137,7 @@ class NoteGenerator:
             markdown_cache_file = NOTE_OUTPUT_DIR / f"{task_id}_markdown.md"
             # 1. 获取字幕/转写：优先缓存 → 平台字幕 → 音频转写
             transcript = None
+            youtube_browser_video = None
 
             # 尝试读取缓存
             if transcript_cache_file.exists():
@@ -147,6 +150,7 @@ class NoteGenerator:
                         full_text=data["full_text"],
                         segments=segments,
                     )
+                    youtube_browser_video = data.get("youtube_browser_video")
                     logger.info(f"已从缓存加载转写结果，共 {len(segments)} 段")
                 except Exception as e:
                     logger.warning(f"加载转写缓存失败: {e}")
@@ -173,20 +177,71 @@ class NoteGenerator:
             # 有字幕时只提取元信息，不下载音视频文件（除非需要截图/视频理解）
             has_transcript = transcript is not None
             need_full_download = not has_transcript or screenshot or video_understanding
-            audio_meta = self._download_media(
-                downloader=downloader,
-                video_url=video_url,
-                quality=quality,
-                audio_cache_file=audio_cache_file,
-                status_phase=TaskStatus.DOWNLOADING,
-                platform=platform,
-                output_path=output_path,
-                screenshot=screenshot,
-                video_understanding=video_understanding,
-                video_interval=video_interval,
-                grid_size=grid_size,
-                skip_download=not need_full_download,
-            )
+            if youtube_browser_video and platform == "youtube":
+                video_id = extract_video_id(str(video_url), platform)
+                if video_id != youtube_browser_video["video_id"]:
+                    raise ValueError("浏览器字幕与当前 YouTube 视频不匹配")
+                storyboard_spec = youtube_browser_video.get("storyboard_spec")
+                raw_info = {
+                    "source": "youtube_browser",
+                    "webpage_url": f"https://www.youtube.com/watch?v={video_id}",
+                    "tags": youtube_browser_video.get("tags") or [],
+                }
+                if youtube_browser_video.get("uploader"):
+                    raw_info["uploader"] = youtube_browser_video["uploader"]
+                if youtube_browser_video.get("description"):
+                    raw_info["description"] = youtube_browser_video["description"]
+                if storyboard_spec:
+                    raw_info["storyboard_spec"] = storyboard_spec
+                audio_meta = AudioDownloadResult(
+                    file_path="",
+                    title=youtube_browser_video["title"],
+                    duration=youtube_browser_video["duration"],
+                    cover_url=youtube_browser_video.get("cover_url") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                    platform=platform,
+                    video_id=video_id,
+                    raw_info=raw_info,
+                )
+                try:
+                    audio_cache_file.write_text(
+                        json.dumps(asdict(audio_meta), ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                except Exception as cache_err:
+                    logger.warning(f"写入 YouTube 浏览器元信息缓存失败: {cache_err}")
+
+                # 视频理解：使用 YouTube Storyboard 精灵图拼装视觉网格，避免后端调用 yt-dlp
+                if video_understanding and storyboard_spec:
+                    try:
+                        frame_interval = video_interval if video_interval and video_interval > 0 else 6
+                        effective_grid = grid_size if grid_size and len(grid_size) >= 2 else [2, 2]
+                        extractor = YouTubeStoryboardExtractor(
+                            storyboard_spec,
+                            duration_sec=audio_meta.duration,
+                        )
+                        self.video_img_urls = extractor.build_vision_grids(
+                            interval_sec=frame_interval,
+                            grid_size=effective_grid,
+                        )
+                        logger.info(f"YouTube Storyboard 视觉拼图生成完成，共 {len(self.video_img_urls)} 张")
+                    except Exception as sb_err:
+                        logger.warning(f"YouTube Storyboard 视频理解拼图失败，降级为纯文本总结: {sb_err}")
+                        self.video_img_urls = []
+            else:
+                audio_meta = self._download_media(
+                    downloader=downloader,
+                    video_url=video_url,
+                    quality=quality,
+                    audio_cache_file=audio_cache_file,
+                    status_phase=TaskStatus.DOWNLOADING,
+                    platform=platform,
+                    output_path=output_path,
+                    screenshot=screenshot,
+                    video_understanding=video_understanding,
+                    video_interval=video_interval,
+                    grid_size=grid_size,
+                    skip_download=not need_full_download,
+                )
 
             # 3. 如果前面没拿到字幕，走转写流程
             if transcript is None:
@@ -200,25 +255,36 @@ class NoteGenerator:
                 )
 
             # 3. GPT 总结
+            effective_formats = list(_format or [])
+            effective_screenshot = screenshot
+            if youtube_browser_video and platform == "youtube" and not (audio_meta.raw_info or {}).get("storyboard_spec"):
+                effective_screenshot = False
+                effective_formats = [f for f in effective_formats if f != "screenshot"]
+
             markdown = self._summarize_text(
                 audio_meta=audio_meta,
                 transcript=transcript,
                 gpt=gpt,
                 markdown_cache_file=markdown_cache_file,
                 link=link,
-                screenshot=screenshot,
-                formats=_format or [],
+                screenshot=effective_screenshot,
+                formats=effective_formats,
                 style=style,
                 extras=extras,
                 video_img_urls=self.video_img_urls,
             )
 
             # 4. 截图 & 链接替换
-            if _format:
+            post_formats = list(effective_formats)
+            if effective_screenshot and "screenshot" not in post_formats:
+                post_formats.append("screenshot")
+            if link and "link" not in post_formats:
+                post_formats.append("link")
+            if post_formats:
                 markdown = self._post_process_markdown(
                     markdown=markdown,
                     video_path=self.video_path,
-                    formats=_format,
+                    formats=post_formats,
                     audio_meta=audio_meta,
                     platform=platform,
                 )
@@ -311,7 +377,8 @@ class NoteGenerator:
         logger.info(f"使用下载器：{downloader_cls.__class__}")
         return instance
 
-    def _update_status(self, task_id: Optional[str], status: Union[str, TaskStatus], message: Optional[str] = None):
+    @staticmethod
+    def _update_status(task_id: Optional[str], status: Union[str, TaskStatus], message: Optional[str] = None):
         """
         创建或更新 {task_id}.status.json，记录当前任务状态
 
@@ -559,6 +626,8 @@ class NoteGenerator:
         # 调用转写器
         try:
             logger.info("开始转写音频")
+            if self.transcriber is None:
+                self.transcriber = self._init_transcriber()
             transcript = self.transcriber.transcript(file_path=audio_file)
             transcript_cache_file.write_text(json.dumps(asdict(transcript), ensure_ascii=False, indent=2), encoding="utf-8")
             logger.info(f"转写并缓存成功 ({transcript_cache_file})")
@@ -639,11 +708,24 @@ class NoteGenerator:
         :param platform: 平台标识，用于链接替换
         :return: 处理后的 Markdown 字符串
         """
-        if "screenshot" in formats and video_path:
-            try:
-                markdown = self._insert_screenshots(markdown, video_path)
-            except Exception as exc:
-                logger.warning("截图插入失败，跳过该步骤")
+        if "screenshot" in formats:
+            if video_path:
+                try:
+                    replaced = self._insert_screenshots(markdown, video_path)
+                    if replaced is not None:
+                        markdown = replaced
+                except Exception as exc:
+                    logger.warning(f"截图插入失败，跳过该步骤: {exc}")
+            elif platform == "youtube" and (audio_meta.raw_info or {}).get("storyboard_spec"):
+                try:
+                    markdown = self._insert_youtube_storyboard_screenshots(
+                        markdown=markdown,
+                        storyboard_spec=audio_meta.raw_info["storyboard_spec"],
+                        duration=audio_meta.duration,
+                        video_id=audio_meta.video_id,
+                    )
+                except Exception as exc:
+                    logger.warning(f"YouTube Storyboard 截图插入失败，跳过该步骤: {exc}")
 
         if "link" in formats:
             try:
@@ -651,6 +733,36 @@ class NoteGenerator:
             except Exception as e:
                 logger.warning(f"链接插入失败，跳过该步骤：{e}")
 
+        return markdown
+
+    def _insert_youtube_storyboard_screenshots(
+        self,
+        markdown: str,
+        storyboard_spec: str,
+        duration: float,
+        video_id: str,
+    ) -> str:
+        """使用 YouTube Storyboard 精灵图替换 Markdown 中的 *Screenshot-mm:ss 标记。"""
+        matches: List[Tuple[str, int]] = extract_screenshot_timestamps(markdown)
+        if not matches:
+            return markdown
+
+        extractor = YouTubeStoryboardExtractor(storyboard_spec, duration_sec=duration)
+        for idx, (marker, ts) in enumerate(matches):
+            try:
+                img_path = extractor.save_screenshot(
+                    timestamp_sec=ts,
+                    output_dir=str(IMAGE_OUTPUT_DIR),
+                    video_id=video_id,
+                    idx=idx,
+                )
+                if not img_path:
+                    continue
+                filename = Path(img_path).name
+                img_url = f"{IMAGE_BASE_URL.rstrip('/')}/{filename}"
+                markdown = markdown.replace(marker, f"![]({img_url})", 1)
+            except Exception as exc:
+                logger.warning(f"生成 YouTube Storyboard 截图失败 (timestamp={ts})：{exc}")
         return markdown
 
     def _insert_screenshots(self, markdown: str, video_path: Path) -> str | None | Any:

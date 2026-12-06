@@ -1,6 +1,6 @@
 import type {
   DeployStatus,
-  GenerateRequest,
+  NoteSubmission,
   Model,
   Provider,
   ProviderCreatePayload,
@@ -12,6 +12,7 @@ import type {
   WhisperModelSize,
 } from './types'
 import { settings } from './storage'
+import { backendJson } from './backend-transport'
 
 interface ApiEnvelope<T> {
   code: number
@@ -24,13 +25,14 @@ function backendUrl(): string {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${backendUrl()}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-    ...init,
-  })
-  if (!res.ok)
-    throw new Error(`HTTP ${res.status}: ${await res.text()}`)
-  const body = (await res.json()) as ApiEnvelope<T> | T
+  const method = init?.method?.toUpperCase()
+  const methodOverride = method === 'GET' || method === 'POST' ? method : undefined
+  const body = await backendJson<ApiEnvelope<T> | T>(
+    backendUrl(),
+    path,
+    init?.body as string | undefined,
+    methodOverride,
+  )
   // 后端 ResponseWrapper 包了 {code, msg, data}；非 0 视为业务错
   if (body && typeof body === 'object' && 'code' in body) {
     const env = body as ApiEnvelope<T>
@@ -177,8 +179,8 @@ export async function getSysHealth(): Promise<{ ok: boolean, msg?: string }> {
   }
 }
 
-export async function generateNote(payload: GenerateRequest): Promise<{ task_id: string }> {
-  return request<{ task_id: string }>('/api/generate_note', {
+export async function generateNote(payload: NoteSubmission): Promise<{ task_id: string }> {
+  return request<{ task_id: string }>(payload.video_id ? '/api/generate_youtube_note' : '/api/generate_note', {
     method: 'POST',
     body: JSON.stringify(payload),
   })
@@ -189,10 +191,7 @@ export async function getTaskStatus(taskId: string): Promise<TaskStatusResponse>
   //   成功：{code:0, data:{status, message, task_id, result?}}
   //   任务失败：{code:500, msg:'xxx', data:null}
   // 这里手动拆，把任务失败翻译成 status:'FAILED'，避免 request() 抛错让 UI 收不到状态
-  const res = await fetch(`${backendUrl()}/api/task_status/${taskId}`)
-  if (!res.ok)
-    throw new Error(`HTTP ${res.status}`)
-  const body = (await res.json()) as { code: number, msg: string, data: TaskStatusResponse | null }
+  const body = await backendJson<ApiEnvelope<TaskStatusResponse | null>>(backendUrl(), `/api/task_status/${encodeURIComponent(taskId)}`)
   if (body.code === 0 && body.data)
     return body.data
   return { status: 'FAILED', message: body.msg || '任务失败', task_id: taskId }
