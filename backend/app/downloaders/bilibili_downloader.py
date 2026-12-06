@@ -65,6 +65,9 @@ class BilibiliDownloader(Downloader, ABC):
                 **auth_opts,
                 'format': "bestaudio[ext=m4a][url!*='akamaized.net']/bestaudio[ext=m4a]/bestaudio/best",
                 'outtmpl': output_path,
+                # B站海外 CDN（如 upos-sz-mirrorcosov.bilivideo.com）对无 Range 头的整文件下载返回 HTTP 567，
+                # 启用 1MB 分片（Range 请求）后返回 206 正常高速下载。
+                'http_chunk_size': 1048576,
                 'http_headers': {
                     'Referer': 'https://www.bilibili.com/',
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -129,9 +132,11 @@ class BilibiliDownloader(Downloader, ABC):
             ydl_opts = {
                 **YDL_RETRY_OPTS,
                 **auth_opts,
-                # 海外机房请求 B 站 Akamai 镜像（akamaized.net）常返回 HTTP 567，优先选 bilivideo 镜像
+                # 海外机房请求 B 站 Akamai 镜像（akamaized.net）常返回 HTTP 567，优先选 bilivideo 镜像；
+                # 同时启用 1MB Range 分片避免海外 COS 镜像无 Range 报 567。
                 'format': "bv*[ext=mp4][url!*='akamaized.net']/bv*[ext=mp4]/bestvideo+bestaudio/best",
                 'outtmpl': output_path,
+                'http_chunk_size': 1048576,
                 'http_headers': {
                     'Referer': 'https://www.bilibili.com/',
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
