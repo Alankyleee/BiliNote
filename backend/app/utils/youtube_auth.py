@@ -209,13 +209,43 @@ def youtube_ytdlp_auth_context(platform: str = "youtube") -> Iterator[Tuple[Dict
             tmp_dir.cleanup()
 
 
+def extract_cookie_header_for_domain(domain_suffix: str) -> str:
+    """从服务器端持久化 Chrome 浏览器快照中提取指定域名的 Cookie 请求头字符串。"""
+    discovered = discover_browser_profile()
+    if discovered is None:
+        return ""
+    try:
+        import yt_dlp
+
+        browser, profile_dir = discovered
+        with tempfile.TemporaryDirectory(prefix="browser_ck_hdr_") as tmp_name:
+            if str(profile_dir):
+                snap = _snapshot_chrome_profile(profile_dir, Path(tmp_name))
+                cfd = (browser, str(snap), None, None)
+            else:
+                cfd = (browser, None, None, None)
+            ydl = yt_dlp.YoutubeDL({"cookiesfrombrowser": cfd, "quiet": True})
+            pairs = [
+                f"{c.name}={c.value}"
+                for c in ydl.cookiejar
+                if domain_suffix in (c.domain or "") and c.name and c.value is not None
+            ]
+            return "; ".join(pairs)
+    except Exception as exc:
+        logger.warning("从服务器浏览器提取 %s Cookie 失败: %s", domain_suffix, exc)
+        return ""
+
+
 def check_youtube_auth_status() -> Dict[str, object]:
-    """检查当前服务器端 YouTube 登录态配置情况（不返回任何 Cookie 明文）。"""
+    """检查当前服务器端浏览器登录态配置情况（不返回任何 Cookie 明文）。"""
     status: Dict[str, object] = {
         "configured": False,
         "authenticated": False,
         "mode": "none",
         "youtube_cookie_count": 0,
+        "bilibili_cookie_count": 0,
+        "bilibili_authenticated": False,
+        "douyin_cookie_count": 0,
         "js_runtimes": list((_detect_js_runtime_opts().get("js_runtimes") or {}).keys()),
     }
 
@@ -228,11 +258,16 @@ def check_youtube_auth_status() -> Dict[str, object]:
             if mode == "none":
                 return status
             ydl = yt_dlp.YoutubeDL({**auth_opts, "quiet": True})
-            names = [c.name for c in ydl.cookiejar if "youtube.com" in (c.domain or "")]
-            status["youtube_cookie_count"] = len(names)
-            status["authenticated"] = any(name in AUTH_COOKIE_NAMES for name in names)
+            yt_names = [c.name for c in ydl.cookiejar if "youtube.com" in (c.domain or "")]
+            bili_names = [c.name for c in ydl.cookiejar if "bilibili.com" in (c.domain or "")]
+            dy_names = [c.name for c in ydl.cookiejar if "douyin.com" in (c.domain or "")]
+            status["youtube_cookie_count"] = len(yt_names)
+            status["authenticated"] = any(name in AUTH_COOKIE_NAMES for name in yt_names)
+            status["bilibili_cookie_count"] = len(bili_names)
+            status["bilibili_authenticated"] = "SESSDATA" in bili_names
+            status["douyin_cookie_count"] = len(dy_names)
     except Exception as exc:
-        logger.warning("检查 YouTube 服务器端登录态失败: %s", exc)
+        logger.warning("检查服务器端浏览器登录态失败: %s", exc)
         status["error"] = str(exc)
 
     return status

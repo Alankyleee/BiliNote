@@ -35,7 +35,15 @@ class BilibiliSubtitleFetcher:
     """通过 B 站官方 API 直拉字幕。"""
 
     def __init__(self):
-        self._cookie = CookieConfigManager().get("bilibili") or ""
+        cookie = (CookieConfigManager().get("bilibili") or "").strip()
+        if not cookie:
+            try:
+                from app.utils.youtube_auth import extract_cookie_header_for_domain
+
+                cookie = extract_cookie_header_for_domain("bilibili.com")
+            except Exception:
+                cookie = ""
+        self._cookie = cookie
 
     def _headers(self) -> dict:
         h = {

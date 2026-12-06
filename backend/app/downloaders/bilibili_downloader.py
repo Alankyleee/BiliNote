@@ -1,3 +1,4 @@
+import contextlib
 import os
 import json
 import logging
@@ -24,69 +25,71 @@ logger = logging.getLogger(__name__)
 apply_bilibili_dm_img_patch()
 
 
+@contextlib.contextmanager
+def _bilibili_auth_context():
+    """加载 B 站登录态（优先后台 CookieConfigManager，其次自动复用服务器端 Chrome 登录态）。"""
+    try:
+        from app.utils.youtube_auth import youtube_ytdlp_auth_context
+    except Exception:
+        yield {}, "none"
+        return
+
+    with youtube_ytdlp_auth_context(platform="bilibili") as ctx:
+        yield ctx
+
+
 class BilibiliDownloader(Downloader, ABC):
     def __init__(self):
         super().__init__()
         self._cookie_mgr = CookieConfigManager()
-        self._cookie = self._cookie_mgr.get('bilibili')
-        self._cookiefile = self._write_netscape_cookie_file()
-
-    def _write_netscape_cookie_file(self) -> Optional[str]:
-        """将 Cookie 写入 Netscape 格式临时文件，返回文件路径（供 yt-dlp cookiefile 使用）"""
-        if not self._cookie:
-            logger.warning("B站 Cookie 未配置，下载可能失败")
-            return None
-        lines = ["# Netscape HTTP Cookie File\n"]
-        for pair in self._cookie.split("; "):
-            if "=" in pair:
-                key, value = pair.split("=", 1)
-                lines.append(f".bilibili.com\tTRUE\t/\tFALSE\t0\t{key}\t{value}\n")
-        tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False, encoding='utf-8')
-        tmp.writelines(lines)
-        tmp.close()
-        logger.info("已生成 B站 Netscape Cookie 文件: %s (条目: %d)", tmp.name, len(lines) - 1)
-        return tmp.name
 
     def download(
         self,
         video_url: str,
         output_dir: Union[str, None] = None,
         quality: DownloadQuality = "fast",
-        need_video:Optional[bool]=False
+        need_video: Optional[bool] = False,
+        skip_download: bool = False,
     ) -> AudioDownloadResult:
         if output_dir is None:
             output_dir = get_data_dir()
         if not output_dir:
-            output_dir=self.cache_data
+            output_dir = self.cache_data
         os.makedirs(output_dir, exist_ok=True)
 
         output_path = os.path.join(output_dir, "%(id)s.%(ext)s")
 
-        ydl_opts = {
-            **YDL_RETRY_OPTS,
-            'format': 'bestaudio[ext=m4a]/bestaudio/best',
-            'outtmpl': output_path,
-            'http_headers': {'Referer': 'https://www.bilibili.com'},
-            'postprocessors': [
-                {
-                    'key': 'FFmpegExtractAudio',
-                    'preferredcodec': 'mp3',
-                    'preferredquality': '64',
-                }
-            ],
-            'noplaylist': True,
-            'quiet': False,
-        }
-        if self._cookiefile:
-            ydl_opts['cookiefile'] = self._cookiefile
+        with _bilibili_auth_context() as (auth_opts, auth_mode):
+            ydl_opts = {
+                **YDL_RETRY_OPTS,
+                **auth_opts,
+                'format': 'bestaudio[ext=m4a]/bestaudio/best',
+                'outtmpl': output_path,
+                'http_headers': {'Referer': 'https://www.bilibili.com'},
+                'noplaylist': True,
+                'quiet': False,
+            }
+            if skip_download:
+                ydl_opts['skip_download'] = True
+                ydl_opts['ignore_no_formats_error'] = True
+            else:
+                ydl_opts['postprocessors'] = [
+                    {
+                        'key': 'FFmpegExtractAudio',
+                        'preferredcodec': 'mp3',
+                        'preferredquality': '64',
+                    }
+                ]
+            if auth_mode != "none":
+                logger.info("B站下载器已加载登录态: %s", auth_mode)
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(video_url, download=True)
-            video_id = info.get("id")
-            title = info.get("title")
-            duration = info.get("duration", 0)
-            cover_url = info.get("thumbnail")
-            audio_path = os.path.join(output_dir, f"{video_id}.mp3")
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(video_url, download=not skip_download)
+                video_id = info.get("id")
+                title = info.get("title")
+                duration = info.get("duration", 0)
+                cover_url = info.get("thumbnail")
+                audio_path = os.path.join(output_dir, f"{video_id}.mp3")
 
         return AudioDownloadResult(
             file_path=audio_path,
@@ -111,33 +114,32 @@ class BilibiliDownloader(Downloader, ABC):
         if output_dir is None:
             output_dir = get_data_dir()
         os.makedirs(output_dir, exist_ok=True)
-        print("video_url",video_url)
-        video_id=extract_video_id(video_url, "bilibili")
+        print("video_url", video_url)
+        video_id = extract_video_id(video_url, "bilibili")
         video_path = os.path.join(output_dir, f"{video_id}.mp4")
         if os.path.exists(video_path):
             return video_path
 
-        # 检查是否已经存在
-
-
         output_path = os.path.join(output_dir, "%(id)s.%(ext)s")
 
-        ydl_opts = {
-            **YDL_RETRY_OPTS,
-            'format': 'bv*[ext=mp4]/bestvideo+bestaudio/best',
-            'outtmpl': output_path,
-            'http_headers': {'Referer': 'https://www.bilibili.com'},
-            'noplaylist': True,
-            'quiet': False,
-            'merge_output_format': 'mp4',  # 确保合并成 mp4
-        }
-        if self._cookiefile:
-            ydl_opts['cookiefile'] = self._cookiefile
+        with _bilibili_auth_context() as (auth_opts, auth_mode):
+            ydl_opts = {
+                **YDL_RETRY_OPTS,
+                **auth_opts,
+                'format': 'bv*[ext=mp4]/bestvideo+bestaudio/best',
+                'outtmpl': output_path,
+                'http_headers': {'Referer': 'https://www.bilibili.com'},
+                'noplaylist': True,
+                'quiet': False,
+                'merge_output_format': 'mp4',  # 确保合并成 mp4
+            }
+            if auth_mode != "none":
+                logger.info("B站视频下载已加载登录态: %s", auth_mode)
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(video_url, download=True)
-            video_id = info.get("id")
-            video_path = os.path.join(output_dir, f"{video_id}.mp4")
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(video_url, download=True)
+                video_id = info.get("id")
+                video_path = os.path.join(output_dir, f"{video_id}.mp4")
 
         if not os.path.exists(video_path):
             raise FileNotFoundError(f"视频文件未找到: {video_path}")
@@ -184,25 +186,22 @@ class BilibiliDownloader(Downloader, ABC):
 
         video_id = extract_video_id(video_url, "bilibili")
 
-        ydl_opts = {
-            **YDL_RETRY_OPTS,
-            'writesubtitles': True,
-            'writeautomaticsub': True,
-            'subtitleslangs': langs,
-            'subtitlesformat': 'srt/json3/best',  # 支持多种格式
-            'skip_download': True,
-            'outtmpl': os.path.join(output_dir, f'{video_id}.%(ext)s'),
-            'quiet': True,
-        }
-
-        # 通过 CookieConfigManager 注入 B站 Cookie（Netscape cookiefile）
-        if self._cookiefile:
-            ydl_opts['cookiefile'] = self._cookiefile
-            ydl_opts['http_headers'] = {'Referer': 'https://www.bilibili.com'}
-
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(video_url, download=True)
+            with _bilibili_auth_context() as (auth_opts, auth_mode):
+                ydl_opts = {
+                    **YDL_RETRY_OPTS,
+                    **auth_opts,
+                    'writesubtitles': True,
+                    'writeautomaticsub': True,
+                    'subtitleslangs': langs,
+                    'subtitlesformat': 'srt/json3/best',  # 支持多种格式
+                    'skip_download': True,
+                    'outtmpl': os.path.join(output_dir, f'{video_id}.%(ext)s'),
+                    'http_headers': {'Referer': 'https://www.bilibili.com'},
+                    'quiet': True,
+                }
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(video_url, download=True)
 
                 # 查找下载的字幕文件
                 subtitles = info.get('requested_subtitles') or {}
