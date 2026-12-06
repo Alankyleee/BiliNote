@@ -95,7 +95,11 @@ def _snapshot_chrome_profile(profile_dir: Path, dest_dir: Path) -> Path:
     return dest_dir
 
 
-def _write_netscape_cookies_from_header(cookie_header: str, target_path: Path) -> Path:
+def _write_netscape_cookies_from_header(
+    cookie_header: str,
+    target_path: Path,
+    domain: str = ".youtube.com",
+) -> Path:
     """将 name=value; name2=value2 形式的 Cookie 字符串转成 Netscape 格式文件供 yt-dlp 使用。"""
     lines = ["# Netscape HTTP Cookie File"]
     for part in cookie_header.split(";"):
@@ -107,7 +111,7 @@ def _write_netscape_cookies_from_header(cookie_header: str, target_path: Path) -
         value = value.strip()
         if not name:
             continue
-        lines.append(f".youtube.com\tTRUE\t/\tTRUE\t2147483647\t{name}\t{value}")
+        lines.append(f"{domain}\tTRUE\t/\tTRUE\t2147483647\t{name}\t{value}")
     target_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target_path
 
@@ -128,9 +132,11 @@ def _detect_js_runtime_opts() -> Dict[str, object]:
 
 
 @contextlib.contextmanager
-def youtube_ytdlp_auth_context() -> Iterator[Tuple[Dict[str, object], str]]:
+def youtube_ytdlp_auth_context(platform: str = "youtube") -> Iterator[Tuple[Dict[str, object], str]]:
     """
-    构建带 YouTube 认证与 JS 运行时配置的 yt-dlp 参数字典，并在退出时清理临时快照。
+    构建带浏览器登录态与 JS 运行时配置的 yt-dlp 参数字典，并在退出时清理临时快照。
+
+    支持多平台（默认 youtube，也支持 douyin 等复用同一服务器端 Chrome 登录态）。
 
     Yields:
         (ydl_auth_opts, auth_mode)
@@ -138,13 +144,36 @@ def youtube_ytdlp_auth_context() -> Iterator[Tuple[Dict[str, object], str]]:
     opts: Dict[str, object] = _detect_js_runtime_opts()
     tmp_dir: Optional[tempfile.TemporaryDirectory] = None
     auth_mode = "none"
+    cookie_domain = f".{platform}.com"
 
     try:
+        # 非 YouTube 平台（如抖音）：如果用户在 BiliNote 后台手动配置了该平台 Cookie，优先使用；
+        # 否则自动复用服务器端持久化 Chrome 浏览器中的登录态。
+        if platform != "youtube":
+            try:
+                from app.services.cookie_manager import CookieConfigManager
+
+                raw_platform_cookie = CookieConfigManager().get(platform)
+            except Exception:
+                raw_platform_cookie = None
+
+            if raw_platform_cookie and raw_platform_cookie.strip():
+                tmp_dir = tempfile.TemporaryDirectory(prefix=f"{platform}_cookie_file_")
+                cookie_path = _write_netscape_cookies_from_header(
+                    raw_platform_cookie.strip(),
+                    Path(tmp_dir.name) / "cookies.txt",
+                    domain=cookie_domain,
+                )
+                opts["cookiefile"] = str(cookie_path)
+                auth_mode = f"cookie_manager:{platform}"
+                yield opts, auth_mode
+                return
+
         discovered = discover_browser_profile()
         if discovered is not None:
             browser, profile_dir = discovered
             if str(profile_dir):
-                tmp_dir = tempfile.TemporaryDirectory(prefix="yt_browser_profile_")
+                tmp_dir = tempfile.TemporaryDirectory(prefix=f"{platform}_browser_profile_")
                 snap = _snapshot_chrome_profile(profile_dir, Path(tmp_dir.name))
                 opts["cookiesfrombrowser"] = (browser, str(snap), None, None)
                 auth_mode = f"browser:{browser}:{profile_dir}"
@@ -152,7 +181,7 @@ def youtube_ytdlp_auth_context() -> Iterator[Tuple[Dict[str, object], str]]:
                 opts["cookiesfrombrowser"] = (browser, None, None, None)
                 auth_mode = f"browser:{browser}"
         else:
-            cookie_file = (os.getenv("YOUTUBE_COOKIE_FILE") or "").strip()
+            cookie_file = (os.getenv("YOUTUBE_COOKIE_FILE") or "").strip() if platform == "youtube" else ""
             if cookie_file and Path(cookie_file).is_file():
                 opts["cookiefile"] = cookie_file
                 auth_mode = f"cookiefile:{cookie_file}"
@@ -160,17 +189,19 @@ def youtube_ytdlp_auth_context() -> Iterator[Tuple[Dict[str, object], str]]:
                 try:
                     from app.services.cookie_manager import CookieConfigManager
 
-                    raw_cookie = CookieConfigManager().get("youtube")
+                    raw_cookie = CookieConfigManager().get(platform)
                 except Exception:
                     raw_cookie = None
 
                 if raw_cookie and raw_cookie.strip():
-                    tmp_dir = tempfile.TemporaryDirectory(prefix="yt_cookie_file_")
+                    tmp_dir = tempfile.TemporaryDirectory(prefix=f"{platform}_cookie_file_")
                     cookie_path = _write_netscape_cookies_from_header(
-                        raw_cookie.strip(), Path(tmp_dir.name) / "cookies.txt"
+                        raw_cookie.strip(),
+                        Path(tmp_dir.name) / "cookies.txt",
+                        domain=cookie_domain,
                     )
                     opts["cookiefile"] = str(cookie_path)
-                    auth_mode = "cookie_manager"
+                    auth_mode = f"cookie_manager:{platform}"
 
         yield opts, auth_mode
     finally:
