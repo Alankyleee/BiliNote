@@ -330,6 +330,12 @@ def _queue_note(data: VideoRequest, background_tasks: BackgroundTasks, youtube_v
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.get("/youtube_auth_status")
+def youtube_auth_status():
+    from app.utils.youtube_auth import check_youtube_auth_status
+    return R.success(check_youtube_auth_status())
+
+
 @router.get("/task_status/{task_id}")
 def get_task_status(task_id: str):
     status_path = os.path.join(NOTE_OUTPUT_DIR, f"{task_id}.status.json")
